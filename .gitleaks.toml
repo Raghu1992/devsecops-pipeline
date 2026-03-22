@@ -1,0 +1,49 @@
+# Gitleaks configuration
+# Docs: https://github.com/gitleaks/gitleaks#configuration
+
+title = "DevSecOps Pipeline — Gitleaks Config"
+
+[extend]
+# Extend the built-in gitleaks ruleset
+useDefault = true
+
+# Custom rules for Azure-specific secrets
+[[rules]]
+id          = "azure-storage-connection-string"
+description = "Azure Storage connection string containing account key"
+regex       = '''DefaultEndpointsProtocol=https;AccountName=[^;]+;AccountKey=[A-Za-z0-9+/=]{86,88}'''
+severity    = "CRITICAL"
+tags        = ["azure", "storage", "credentials"]
+
+[[rules]]
+id          = "azure-sas-token"
+description = "Azure Shared Access Signature (SAS) token"
+regex       = '''(sv|sig|se|spr|srt|ss|sp)=[A-Za-z0-9%/+]+'''
+severity    = "HIGH"
+tags        = ["azure", "storage", "sas"]
+
+[[rules]]
+id          = "azure-client-secret"
+description = "Potential Azure AD client secret"
+regex       = '''(?i)(client[_-]?secret|app[_-]?secret)\s*[=:]\s*['\"]?[A-Za-z0-9~_.-]{32,}'''
+severity    = "CRITICAL"
+tags        = ["azure", "aad", "credentials"]
+
+# Allowlist — do NOT alert on these patterns
+[allowlist]
+description = "Global allowlist for test fixtures and documentation examples"
+
+regexes = [
+  # Placeholder values in documentation and examples
+  '''PLACEHOLDER|YOUR_SECRET|CHANGEME|<your_|example_value|xxx+''',
+  # Terraform variable references (not actual secrets)
+  '''\$\{var\.|data\.azurerm_''',
+]
+
+paths = [
+  # Test fixtures may contain fake credentials
+  "tests/fixtures/",
+  "docs/",
+  ".github/workflows/",
+  "README.md",
+]

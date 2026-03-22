@@ -1,0 +1,5 @@
+# Semgrep ignore paths
+.terraform/
+*.tfstate
+*.tfstate.backup
+docs/

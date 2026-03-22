@@ -1,0 +1,131 @@
+name: Terraform Plan
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "infra/**"
+
+permissions:
+  contents: read
+  pull-requests: write
+  id-token: write  # Required for OIDC authentication to Azure
+
+env:
+  TF_VERSION: "1.8.5"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_USE_OIDC: true  # Federated credentials — no client secret required
+
+jobs:
+  terraform-plan:
+    name: "Terraform Fmt + Validate + Plan"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: true
+
+      - name: Login to Azure (OIDC — no client secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Init
+        id: init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ secrets.TF_STATE_RG }}" \
+            -backend-config="storage_account_name=${{ secrets.TF_STATE_SA }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=devsecops-pipeline/terraform.tfstate"
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -var="environment=dev" \
+            -var="owner=ci-pipeline" \
+            -var="cost_center=engineering" \
+            -var="admin_object_id=${{ secrets.ADMIN_OBJECT_ID }}" \
+            -no-color \
+            -out=tfplan.binary 2>&1 | tee plan_output.txt
+
+      - name: Post Plan as PR Comment
+        uses: actions/github-script@v7
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            const fs = require("fs");
+            const plan = fs.readFileSync("infra/plan_output.txt", "utf8");
+            const truncated = plan.length > 60000
+              ? plan.substring(0, 60000) + "\n\n... [truncated — see Actions log for full output]"
+              : plan;
+
+            const fmt    = "${{ steps.fmt.outcome }}";
+            const init   = "${{ steps.init.outcome }}";
+            const val    = "${{ steps.validate.outcome }}";
+            const planOk = "${{ steps.plan.outcome }}";
+            const icon   = r => r === "success" ? "✅" : "❌";
+
+            const body = `## Terraform Plan
+
+            | Step | Status |
+            |------|--------|
+            | Format | ${icon(fmt)} \`${fmt}\` |
+            | Init | ${icon(init)} \`${init}\` |
+            | Validate | ${icon(val)} \`${val}\` |
+            | Plan | ${icon(planOk)} \`${planOk}\` |
+
+            <details><summary>Show Plan</summary>
+
+            \`\`\`hcl
+            ${truncated}
+            \`\`\`
+
+            </details>
+
+            *Pushed by @${{ github.actor }}, action: \`${{ github.event_name }}\`*`;
+
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const prev = comments.data.find(c =>
+              c.user.login === "github-actions[bot]" && c.body.includes("Terraform Plan")
+            );
+            if (prev) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: prev.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }

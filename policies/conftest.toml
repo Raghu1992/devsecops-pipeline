@@ -1,0 +1,4 @@
+# Conftest configuration
+# Run: conftest test plan.json --policy policies/terraform --namespace azure
+policy    = "policies/terraform"
+namespace = "azure"

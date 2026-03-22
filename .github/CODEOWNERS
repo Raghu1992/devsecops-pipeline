@@ -1,0 +1,11 @@
+# All files require review from the repo owner
+* @Raghu1992
+
+# Infrastructure changes require explicit review
+infra/ @Raghu1992
+
+# Policy changes require explicit review (changes here affect what gets blocked)
+policies/ @Raghu1992
+
+# Workflow changes require explicit review
+.github/workflows/ @Raghu1992

@@ -1,0 +1,30 @@
+# Checkov configuration
+# Docs: https://www.checkov.io/2.Basics/CLI%20Command%20Reference.html
+
+directory:
+  - infra/
+
+output:
+  - sarif
+  - cli
+
+# Only hard-fail on HIGH and CRITICAL — MEDIUM/LOW produce warnings in CI
+hard-fail-on:
+  - CRITICAL
+  - HIGH
+
+# Framework-specific checks
+framework:
+  - terraform
+
+compact: true
+
+# Skipped checks with justification
+# Format: CHECK_ID: "reason"
+skip-check:
+  # CKV_AZURE_33: Storage logging — not applicable to this demo (no diagnostic settings resource)
+  - CKV_AZURE_33
+  # CKV2_AZURE_1: Storage threat protection — Azure Defender out of scope for this demo
+  - CKV2_AZURE_1
+  # CKV_AZURE_36: Storage queue logging — demo does not use queues
+  - CKV_AZURE_36

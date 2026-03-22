@@ -1,0 +1,284 @@
+name: Security Gates
+
+# Required status check on every PR targeting main.
+# Nothing merges without all gates passing.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write   # Required to upload SARIF to GitHub Security tab
+
+env:
+  TF_VERSION: "1.8.5"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+
+  # ============================================================
+  # GATE 1: Secret Scanning — runs first, blocks all other gates
+  # If secrets are found in commit history, nothing else runs.
+  # ============================================================
+  secret-scan:
+    name: "Gate 1 — Secret Scanning (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history for secret scanning)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history required by Gitleaks
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          config-path: .gitleaks.toml
+
+  # ============================================================
+  # GATES 2-5: Run in parallel after secret scan passes
+  # ============================================================
+
+  # GATE 2: SAST — static analysis of application and IaC code
+  sast:
+    name: "Gate 2 — SAST (Semgrep)"
+    runs-on: ubuntu-latest
+    needs: secret-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Semgrep
+        uses: semgrep/semgrep-action@v1
+        with:
+          config: >
+            p/python
+            p/dockerfile
+            p/terraform
+            p/secrets
+          generateSarif: "1"
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+
+      - name: Upload Semgrep SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  # GATE 3: Checkov — CIS Azure Benchmark controls on Terraform
+  iac-checkov:
+    name: "Gate 3 — IaC Security (Checkov)"
+    runs-on: ubuntu-latest
+    needs: secret-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          config_file: checkov/.checkov.yaml
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+          # Hard-fail on HIGH and CRITICAL (configured in .checkov.yaml)
+
+      - name: Upload Checkov SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov-results.sarif
+          category: checkov
+
+  # GATE 4: tfsec — Azure-specific Terraform misconfigurations
+  iac-tfsec:
+    name: "Gate 4 — IaC Security (tfsec)"
+    runs-on: ubuntu-latest
+    needs: secret-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run tfsec
+        uses: aquasecurity/tfsec-pr-commenter-action@v1.2.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          tfsec_args: >
+            --minimum-severity HIGH
+            --format sarif
+            --out tfsec-results.sarif
+            infra/
+
+      - name: Upload tfsec SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: tfsec-results.sarif
+          category: tfsec
+
+  # GATE 5: OPA/Conftest — Custom policy enforcement on Terraform plan
+  policy-conftest:
+    name: "Gate 5 — Policy-as-Code (OPA/Conftest)"
+    runs-on: ubuntu-latest
+    needs: secret-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init (local backend for plan)
+        working-directory: infra/
+        run: |
+          terraform init -backend=false
+
+      - name: Terraform Plan (generate plan JSON for Conftest)
+        working-directory: infra/
+        run: |
+          terraform plan \
+            -var="environment=dev" \
+            -var="owner=ci-pipeline" \
+            -var="cost_center=engineering" \
+            -var="admin_object_id=00000000-0000-0000-0000-000000000000" \
+            -out=tfplan.binary
+          terraform show -json tfplan.binary > tfplan.json
+
+      - name: Install Conftest
+        run: |
+          CONFTEST_VERSION="0.55.0"
+          curl -Lo conftest.tar.gz \
+            "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          tar -xzf conftest.tar.gz conftest
+          sudo mv conftest /usr/local/bin/
+
+      - name: Run Conftest policies against Terraform plan
+        working-directory: infra/
+        run: |
+          conftest test tfplan.json \
+            --policy ../policies/terraform \
+            --namespace azure \
+            --output table \
+            --all-namespaces
+
+  # GATE 6: Container Image Scanning — build and scan with Trivy
+  container-scan:
+    name: "Gate 6 — Container Scan (Trivy)"
+    runs-on: ubuntu-latest
+    needs: secret-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: |
+          docker build -t devsecops-demo:${{ github.sha }} app/
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: devsecops-demo:${{ github.sha }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+          exit-code: "1"  # Fail the job if HIGH or CRITICAL CVEs found
+          ignore-unfixed: true
+
+      - name: Upload Trivy SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+  # ============================================================
+  # SUMMARY: Aggregates all gate results and posts a PR comment
+  # This is the job set as the required branch protection check.
+  # ============================================================
+  gate-summary:
+    name: "Security Gate Summary"
+    runs-on: ubuntu-latest
+    needs:
+      - secret-scan
+      - sast
+      - iac-checkov
+      - iac-tfsec
+      - policy-conftest
+      - container-scan
+    if: always() && github.event_name == 'pull_request'
+    steps:
+      - name: Post gate summary as PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const jobs = {
+              "Gate 1 — Secret Scanning": "${{ needs.secret-scan.result }}",
+              "Gate 2 — SAST":            "${{ needs.sast.result }}",
+              "Gate 3 — Checkov":         "${{ needs.iac-checkov.result }}",
+              "Gate 4 — tfsec":           "${{ needs.iac-tfsec.result }}",
+              "Gate 5 — Conftest":        "${{ needs.policy-conftest.result }}",
+              "Gate 6 — Trivy":           "${{ needs.container-scan.result }}",
+            };
+
+            const icon = (result) => ({
+              success: "✅", failure: "❌", cancelled: "⚠️", skipped: "⏭️"
+            }[result] || "❓");
+
+            const allPassed = Object.values(jobs).every(r => r === "success");
+
+            const rows = Object.entries(jobs)
+              .map(([name, result]) => `| ${icon(result)} | ${name} | \`${result}\` |`)
+              .join("\n");
+
+            const body = `## 🔐 Security Gate Results
+
+            ${allPassed ? "✅ **All security gates passed. Ready to merge.**" : "❌ **One or more security gates failed. Review findings before merging.**"}
+
+            | Status | Gate | Result |
+            |--------|------|--------|
+            ${rows}
+
+            <details>
+            <summary>What each gate checks</summary>
+
+            | Gate | Tool | Checks |
+            |------|------|--------|
+            | 1 | Gitleaks | API keys, tokens, passwords in code/git history |
+            | 2 | Semgrep | Code vulnerabilities (injection, insecure defaults) |
+            | 3 | Checkov | CIS Azure Benchmark controls on Terraform IaC |
+            | 4 | tfsec | Azure-specific Terraform misconfigurations |
+            | 5 | OPA/Conftest | Custom organisational policies on Terraform plan |
+            | 6 | Trivy | CVEs in container OS packages and dependencies |
+
+            </details>
+
+            ---
+            *View detailed findings in the [Security tab](../../security/code-scanning).*`;
+
+            // Delete previous summary comment if it exists
+            const comments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const prev = comments.data.find(c =>
+              c.user.login === "github-actions[bot]" &&
+              c.body.includes("Security Gate Results")
+            );
+            if (prev) {
+              await github.rest.issues.deleteComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: prev.id,
+              });
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
